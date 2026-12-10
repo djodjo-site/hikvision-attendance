@@ -343,15 +343,6 @@ TRANSLATIONS = {
         "mat_badge": "Matricule :",
         "mat_name": "Nom :",
         "mat_dept": "Département :",
-        "mat_all_depts": "Tous les départements",
-        "mat_search_label": "Nom ou Matricule",
-        "mat_search_ph": "Rechercher par nom ou matricule...",
-        "mat_reset": "Réinitialiser",
-        "mat_legend": "Légende :",
-        "mat_leg_ontime": "Entrée & sortie à l'heure",
-        "mat_leg_sunday": "Dimanche",
-        "mat_leg_holiday": "Jour férié",
-        "mat_leg_other": "Retard / Sortie anticipée / Incomplet",
     },
     "en": {
         "login_title": "HR Login - Hikvision",
@@ -518,15 +509,6 @@ TRANSLATIONS = {
         "mat_badge": "Employee ID:",
         "mat_name": "Name:",
         "mat_dept": "Department:",
-        "mat_all_depts": "All departments",
-        "mat_search_label": "Name or Employee ID",
-        "mat_search_ph": "Search by name or employee ID...",
-        "mat_reset": "Reset",
-        "mat_legend": "Legend:",
-        "mat_leg_ontime": "On-time check-in & check-out",
-        "mat_leg_sunday": "Sunday",
-        "mat_leg_holiday": "Public holiday",
-        "mat_leg_other": "Late / Early departure / Incomplete",
     },
 }
 
@@ -604,19 +586,6 @@ DEFAULT_OT_MULTIPLIER = float(os.getenv("ATTENDANCE_DEFAULT_OT_MULTIPLIER", "1.5
 SALARY_CURRENCY = os.getenv("ATTENDANCE_SALARY_CURRENCY", "CDF")
 ALLOWED_CURRENCIES = ("CDF", "USD", "EUR")
 LOCAL_TZ = ZoneInfo("Africa/Kinshasa")
-
-# Jours fériés fixes (mois, jour) - RDC
-FIXED_ANNUAL_HOLIDAYS = {
-    (1, 1): "Nouvel An",
-    (1, 4): "Martyrs de l'Indépendance",
-    (1, 16): "Héros National Laurent-Désiré Kabila",
-    (1, 17): "Héros National Patrice Emery Lumumba",
-    (5, 1): "Fête du Travail",
-    (5, 17): "Journée des Forces Armées",
-    (6, 30): "Fête de l'Indépendance",
-    (8, 1): "Fête des Parents",
-    (12, 25): "Noël",
-}
 
 
 def _coerce_currency(val, default_currency: str = None) -> str:
@@ -786,14 +755,6 @@ def init_database_tables():
                 FROM employees
                 WHERE schedule_id IS NOT NULL
                 ON CONFLICT DO NOTHING
-            """)
-
-            # Table des jours fériés configurables (en plus des jours fériés fixes annuels)
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS public_holidays (
-                    holiday_date DATE PRIMARY KEY,
-                    label VARCHAR(150) NOT NULL
-                )
             """)
 
         conn.commit()
@@ -993,40 +954,6 @@ def load_employee_pay_map(cursor) -> dict:
     return pay_map
 
 
-def load_holidays_map(cursor, start_date: date, end_date: date) -> dict[date, str]:
-    """
-    Charge les jours fériés sur l'intervalle [start_date, end_date] :
-    - Combine les jours fériés annuels fixes (FIXED_ANNUAL_HOLIDAYS)
-    - Et les jours fériés enregistrés dans la table public_holidays
-    """
-    holidays: dict[date, str] = {}
-    cur = start_date
-    while cur <= end_date:
-        key_md = (cur.month, cur.day)
-        if key_md in FIXED_ANNUAL_HOLIDAYS:
-            holidays[cur] = FIXED_ANNUAL_HOLIDAYS[key_md]
-        cur += timedelta(days=1)
-
-    try:
-        cursor.execute(
-            """
-            SELECT holiday_date, label
-            FROM public_holidays
-            WHERE holiday_date BETWEEN %s AND %s
-            """,
-            (start_date, end_date),
-        )
-        for row in cursor.fetchall():
-            h_date = row["holiday_date"]
-            if isinstance(h_date, datetime):
-                h_date = h_date.date()
-            holidays[h_date] = row["label"]
-    except Exception:
-        pass
-
-    return holidays
-
-
 def group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date_str: str = None, end_date_str: str = None):
     """
     Regroupe les pointages en shifts, employé par employé et dans l'ordre chronologique.
@@ -1087,21 +1014,12 @@ def group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date_str: str = None,
     return grouped
 
 
-def build_monthly_matrix_data(
-    cursor,
-    start_date_str: str,
-    end_date_str: str,
-    unknown_label: str = "Inconnu",
-    department_filter: str = None,
-    search_filter: str = None,
-):
+def build_monthly_matrix_data(cursor, start_date_str: str, end_date_str: str, unknown_label: str = "Inconnu"):
     """
     Construit la grille matricielle (employés x jours de la période) :
     - Liste ordonnée des dates de start_date à end_date (jusqu'à 31 jours)
-    - Liste des départements distincts pour le filtre
-    - Dictionnaire des jours fériés sur la période
-    - Pour chaque employé filtré, ses pointages et son statut de ponctualité par jour :
-      {"in": "07:55", "out": "17:05", "is_ontime": True}
+    - Pour chaque employé actif (même sans pointage), ses pointages par jour :
+      {"in": "08:55", "out": "17:20"} ou {"in": "08:55", "out": ""} si un seul badgeage.
     """
     s_date = _parse_iso_date(start_date_str)
     e_date = _parse_iso_date(end_date_str)
@@ -1114,46 +1032,14 @@ def build_monthly_matrix_data(
         days_list.append(cur)
         cur += timedelta(days=1)
 
-    holidays_map = load_holidays_map(cursor, s_date, days_list[-1] if days_list else e_date)
     emp_scheds_lookup = load_employee_schedules_map(cursor)
 
-    # Liste des départements existants pour alimenter le menu déroulant
     cursor.execute("""
-        SELECT DISTINCT TRIM(department) AS dept
-        FROM employees
-        WHERE department IS NOT NULL AND TRIM(department) <> ''
-        ORDER BY dept ASC
-    """)
-    departments_list = [row["dept"] for row in cursor.fetchall()]
-
-    # Requête employés avec filtres département et recherche nom/matricule
-    emp_sql = """
         SELECT badge_or_card_id, first_name, last_name, department
         FROM employees
         WHERE COALESCE(is_active, TRUE) = TRUE
-    """
-    emp_params = []
-    clean_dept = (department_filter or "").strip()
-    clean_search = (search_filter or "").strip()
-
-    if clean_dept:
-        emp_sql += " AND TRIM(COALESCE(department, '')) = %s"
-        emp_params.append(clean_dept)
-
-    if clean_search:
-        like_term = f"%{clean_search}%"
-        emp_sql += """
-            AND (
-                badge_or_card_id ILIKE %s
-                OR COALESCE(first_name, '') ILIKE %s
-                OR COALESCE(last_name, '') ILIKE %s
-                OR (COALESCE(first_name, '') || ' ' || COALESCE(last_name, '')) ILIKE %s
-            )
-        """
-        emp_params.extend([like_term, like_term, like_term, like_term])
-
-    emp_sql += " ORDER BY badge_or_card_id ASC"
-    cursor.execute(emp_sql, tuple(emp_params))
+        ORDER BY badge_or_card_id ASC
+    """)
     employees_rows = cursor.fetchall()
 
     extended_start = (s_date - timedelta(days=2)).isoformat()
@@ -1192,45 +1078,27 @@ def build_monthly_matrix_data(
             "days": {}
         }
 
-    has_active_filter = bool(clean_dept or clean_search)
-
     for _, info in grouped_shifts.items():
         b = info["badge_or_card_id"]
-        emp_dept = info.get("department") or "-"
-        emp_name = f"{info.get('first_name') or ''} {info.get('last_name') or ''}".strip()
-
         if b not in matrix:
-            # Si un filtre est actif, on n'ajoute pas les badges inconnus qui ne correspondent pas aux critères
-            if has_active_filter:
-                if clean_dept and emp_dept.strip() != clean_dept:
-                    continue
-                if clean_search and (
-                    clean_search.lower() not in str(b).lower()
-                    and clean_search.lower() not in emp_name.lower()
-                ):
-                    continue
             matrix[b] = {
                 "badge": b,
-                "name": emp_name,
-                "department": emp_dept,
+                "name": f"{info.get('first_name') or ''} {info.get('last_name') or ''}".strip(),
+                "department": info.get("department") or "-",
                 "days": {}
             }
 
         sorted_ts = sorted(info["timestamps"], key=lambda x: x[1])
         cin = sorted_ts[0][1]
         cout = sorted_ts[-1][1] if len(sorted_ts) > 1 else None
-        shift = info["shift"]
-        compliance = evaluate_shift_compliance(cin, cout, shift)
 
         p_date = info["punch_date"]
         matrix[b]["days"][p_date] = {
             "in": cin.strftime("%H:%M") if cin else "",
             "out": cout.strftime("%H:%M") if cout else "",
-            "is_ontime": bool(compliance["is_compliant"]),
-            "is_complete": bool(compliance["is_complete"]),
         }
 
-    return days_list, list(matrix.values()), s_date, e_date, departments_list, holidays_map
+    return days_list, list(matrix.values()), s_date, e_date
 
 
 def compute_service_and_overtime(
@@ -3038,8 +2906,6 @@ async def attendance_matrix_report(
     request: Request,
     start_date: str = None,
     end_date: str = None,
-    department: str = None,
-    search: str = None,
     drh_session: str = Cookie(None),
     lang: str = Cookie(None)
 ):
@@ -3059,28 +2925,13 @@ async def attendance_matrix_report(
         last_day = calendar.monthrange(today.year, today.month)[1]
         end_date = today.replace(day=last_day).isoformat()
 
-    selected_dept = (department or "").strip()
-    search_val = (search or "").strip()
-
-    days_list, emp_matrix, s_date, e_date, departments_list, holidays_map = (
-        [],
-        [],
-        _parse_iso_date(start_date),
-        _parse_iso_date(end_date),
-        [],
-        {},
-    )
+    days_list, emp_matrix, s_date, e_date = [], [], _parse_iso_date(start_date), _parse_iso_date(end_date)
     conn = None
     try:
         conn = get_db_connection()
         with conn.cursor() as cursor:
-            days_list, emp_matrix, s_date, e_date, departments_list, holidays_map = build_monthly_matrix_data(
-                cursor,
-                start_date,
-                end_date,
-                tr("unknown", current_lang),
-                department_filter=selected_dept,
-                search_filter=search_val,
+            days_list, emp_matrix, s_date, e_date = build_monthly_matrix_data(
+                cursor, start_date, end_date, tr("unknown", current_lang)
             )
         conn.close()
     except Exception as e:
@@ -3093,20 +2944,7 @@ async def attendance_matrix_report(
         print(f"Erreur matrice mensuelle : {e}")
 
     num_cols = max(1, len(days_list))
-    day_headers_parts = []
-    for d in days_list:
-        is_holiday = d in holidays_map
-        is_sunday = d.weekday() == 6
-        th_cls = "day-col"
-        title_attr = d.isoformat()
-        if is_holiday:
-            th_cls += " th-holiday"
-            title_attr = f"{d.isoformat()} - {holidays_map[d]}"
-        elif is_sunday:
-            th_cls += " th-sunday"
-            title_attr = f"{d.isoformat()} - {tr('mat_leg_sunday', current_lang)}"
-        day_headers_parts.append(f'<th class="{th_cls}" title="{esc(title_attr)}">{d.day}</th>')
-    day_headers_html = "".join(day_headers_parts)
+    day_headers_html = "".join(f'<th class="day-col">{d.day}</th>' for d in days_list)
 
     c1 = max(1, num_cols // 3)
     c2 = max(1, num_cols // 3)
@@ -3117,49 +2955,20 @@ async def attendance_matrix_report(
         cells_html = ""
         for d in days_list:
             rec = emp["days"].get(d)
-            is_holiday = d in holidays_map
-            is_sunday = d.weekday() == 6
-            is_ontime = bool(rec and rec.get("is_ontime"))
-
-            # Priorité des couleurs : Jour férié > Dimanche > À l'heure > Standard
-            cell_classes = ["punch-cell"]
-            cell_title = d.isoformat()
-            if is_holiday:
-                cell_classes.append("cell-holiday")
-                cell_title = f"{d.isoformat()} ({holidays_map[d]})"
-            elif is_sunday:
-                cell_classes.append("cell-sunday")
-                cell_title = f"{d.isoformat()} ({tr('mat_leg_sunday', current_lang)})"
-            elif is_ontime:
-                cell_classes.append("cell-ontime")
-                cell_title = f"{d.isoformat()} ({tr('mat_leg_ontime', current_lang)})"
-            elif not rec:
-                cell_classes.append("empty-cell")
-
-            cls_str = " ".join(cell_classes)
             if rec:
                 in_t = esc(rec["in"])
                 out_t = esc(rec["out"]) if rec["out"] else "&nbsp;"
-                cells_html += f'<td class="{cls_str}" title="{esc(cell_title)}"><div>{in_t}</div><div>{out_t}</div></td>'
+                cells_html += f'<td class="punch-cell"><div>{in_t}</div><div>{out_t}</div></td>'
             else:
-                cells_html += f'<td class="{cls_str}" title="{esc(cell_title)}">&nbsp;<br>&nbsp;</td>'
+                cells_html += '<td class="punch-cell empty-cell">&nbsp;<br>&nbsp;</td>'
 
-        emp_key = f"{emp['badge']}_{emp['name']}"
         blocks_html += f"""
-            <tr class="emp-meta-row emp-block-row"
-                data-emp-key="{esc(emp_key)}"
-                data-badge="{esc(str(emp['badge']).lower())}"
-                data-name="{esc(emp['name'].lower())}"
-                data-dept="{esc(emp['department'].lower())}">
+            <tr class="emp-meta-row">
                 <td colspan="{c1}" class="text-start ps-2"><strong>{tr("mat_badge", current_lang)}</strong> {esc(emp['badge'])}</td>
                 <td colspan="{c2}" class="text-start ps-2"><strong>{tr("mat_name", current_lang)}</strong> {esc(emp['name'])}</td>
                 <td colspan="{c3}" class="text-start ps-2"><strong>{tr("mat_dept", current_lang)}</strong> {esc(emp['department'])}</td>
             </tr>
-            <tr class="emp-times-row emp-block-row"
-                data-emp-key="{esc(emp_key)}"
-                data-badge="{esc(str(emp['badge']).lower())}"
-                data-name="{esc(emp['name'].lower())}"
-                data-dept="{esc(emp['department'].lower())}">
+            <tr class="emp-times-row">
                 {cells_html}
             </tr>
         """
@@ -3167,17 +2976,7 @@ async def attendance_matrix_report(
     if not emp_matrix:
         blocks_html = f'<tr><td colspan="{num_cols}" class="text-center py-4 text-muted">{tr("rep_none", current_lang)}</td></tr>'
 
-    dept_options_html = f'<option value="">{tr("mat_all_depts", current_lang)}</option>'
-    for dept_name in departments_list:
-        sel = "selected" if dept_name == selected_dept else ""
-        dept_options_html += f'<option value="{esc(dept_name)}" {sel}>{esc(dept_name)}</option>'
-
-    export_url = (
-        f"/reports/matrix/export/excel?start_date={quote(s_date.isoformat())}"
-        f"&end_date={quote(e_date.isoformat())}"
-        f"&department={quote(selected_dept)}"
-        f"&search={quote(search_val)}"
-    )
+    export_url = f"/reports/matrix/export/excel?start_date={quote(s_date.isoformat())}&end_date={quote(e_date.isoformat())}"
 
     html_content = f"""
     <!DOCTYPE html>
@@ -3195,27 +2994,12 @@ async def attendance_matrix_report(
             .matrix-table {{ width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 11px; }}
             .matrix-table th, .matrix-table td {{ border: 1px solid #333; padding: 3px 2px; text-align: center; vertical-align: middle; }}
             .matrix-table th.day-col {{ background: #f1f5f9; font-weight: 700; font-size: 11px; }}
-            .matrix-table th.th-sunday {{ background: #f8d7da !important; color: #842029 !important; }}
-            .matrix-table th.th-holiday {{ background: #fff3cd !important; color: #664d03 !important; }}
             .emp-meta-row td {{ background: #eef2f6; font-size: 11px; padding: 4px 6px; border-top: 2px solid #111; }}
             .punch-cell {{ line-height: 1.25; font-family: Consolas, monospace; font-size: 10.5px; height: 34px; }}
-            .cell-ontime {{ background-color: #d1e7dd !important; color: #0f5132 !important; font-weight: 700; }}
-            .cell-sunday {{ background-color: #f8d7da !important; color: #842029 !important; }}
-            .cell-holiday {{ background-color: #fff3cd !important; color: #664d03 !important; }}
-            .legend-item {{
-                display: inline-flex;
-                align-items: center;
-                gap: 6px;
-                padding: 4px 10px;
-                border-radius: 6px;
-                border: 1px solid #cbd5e1;
-                font-size: 12px;
-                font-weight: 600;
-            }}
             @media print {{
                 @page {{ size: A4 landscape; margin: 6mm; }}
                 .no-print {{ display: none !important; }}
-                body {{ background: #fff !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+                body {{ background: #fff !important; }}
                 .matrix-sheet {{ box-shadow: none !important; padding: 0 !important; }}
                 .matrix-table {{ font-size: 9px; }}
                 .punch-cell {{ font-size: 8.5px; height: 28px; padding: 1px; }}
@@ -3241,48 +3025,22 @@ async def attendance_matrix_report(
             <div class="card shadow-sm mb-3 no-print">
                 <div class="card-body p-3">
                     <form method="GET" action="/reports/matrix" class="row g-2 align-items-end">
-                        <div class="col-md-2">
+                        <div class="col-md-3">
                             <label class="form-label small fw-bold">{tr("start_date", current_lang)}</label>
                             <input type="date" class="form-control form-control-sm" name="start_date" value="{esc(s_date.isoformat())}" required>
                         </div>
-                        <div class="col-md-2">
+                        <div class="col-md-3">
                             <label class="form-label small fw-bold">{tr("end_date", current_lang)}</label>
                             <input type="date" class="form-control form-control-sm" name="end_date" value="{esc(e_date.isoformat())}" required>
                         </div>
                         <div class="col-md-2">
-                            <label class="form-label small fw-bold">{tr("emp_dept", current_lang)}</label>
-                            <select class="form-select form-select-sm" id="matrixDeptFilter" name="department">
-                                {dept_options_html}
-                            </select>
+                            <button type="submit" class="btn btn-primary btn-sm w-100"><i class="fa-solid fa-magnifying-glass me-1"></i> {tr("filter_btn", current_lang)}</button>
                         </div>
-                        <div class="col-md-3">
-                            <label class="form-label small fw-bold">{tr("mat_search_label", current_lang)}</label>
-                            <input type="text" class="form-control form-control-sm" id="matrixSearchInput" name="search" value="{esc(search_val)}" placeholder="{tr("mat_search_ph", current_lang)}">
-                        </div>
-                        <div class="col-md-3 d-flex flex-wrap gap-1 justify-content-md-end">
-                            <button type="submit" class="btn btn-primary btn-sm"><i class="fa-solid fa-magnifying-glass me-1"></i> {tr("filter_btn", current_lang)}</button>
-                            <a href="/reports/matrix" class="btn btn-outline-secondary btn-sm">{tr("mat_reset", current_lang)}</a>
-                            <a href="{export_url}" id="matrixExcelBtn" class="btn btn-success btn-sm fw-semibold"><i class="fa-solid fa-file-excel me-1"></i> {tr("export_excel", current_lang)}</a>
+                        <div class="col-md-4 text-end">
+                            <a href="{export_url}" class="btn btn-success btn-sm fw-semibold"><i class="fa-solid fa-file-excel me-1"></i> {tr("export_excel", current_lang)}</a>
                             <button type="button" onclick="window.print();" class="btn btn-outline-dark btn-sm fw-semibold"><i class="fa-solid fa-print me-1"></i> {tr("print_pdf", current_lang)}</button>
                         </div>
                     </form>
-
-                    <!-- Légende des couleurs -->
-                    <div class="d-flex flex-wrap align-items-center gap-2 mt-3 pt-2 border-top">
-                        <span class="small fw-bold text-muted me-1">{tr("mat_legend", current_lang)}</span>
-                        <span class="legend-item cell-ontime">
-                            <i class="fa-solid fa-circle-check"></i> {tr("mat_leg_ontime", current_lang)}
-                        </span>
-                        <span class="legend-item cell-sunday">
-                            <i class="fa-solid fa-calendar-xmark"></i> {tr("mat_leg_sunday", current_lang)}
-                        </span>
-                        <span class="legend-item cell-holiday">
-                            <i class="fa-solid fa-star"></i> {tr("mat_leg_holiday", current_lang)}
-                        </span>
-                        <span class="legend-item bg-white text-dark">
-                            <i class="fa-regular fa-clock"></i> {tr("mat_leg_other", current_lang)}
-                        </span>
-                    </div>
                 </div>
             </div>
 
@@ -3297,39 +3055,13 @@ async def attendance_matrix_report(
                         <thead>
                             <tr>{day_headers_html}</tr>
                         </thead>
-                        <tbody id="matrixTableBody">
+                        <tbody>
                             {blocks_html}
                         </tbody>
                     </table>
                 </div>
             </div>
         </div>
-
-        <script>
-            document.addEventListener("DOMContentLoaded", function () {{
-                const searchInput = document.getElementById("matrixSearchInput");
-                const deptSelect = document.getElementById("matrixDeptFilter");
-                const rows = Array.from(document.querySelectorAll(".emp-block-row"));
-
-                function filterMatrixLive() {{
-                    const q = (searchInput ? searchInput.value : "").toLowerCase().trim();
-                    const d = (deptSelect ? deptSelect.value : "").toLowerCase().trim();
-
-                    rows.forEach(trEl => {{
-                        const badge = trEl.dataset.badge || "";
-                        const name = trEl.dataset.name || "";
-                        const dept = trEl.dataset.dept || "";
-
-                        const matchSearch = !q || badge.includes(q) || name.includes(q);
-                        const matchDept = !d || dept === d;
-                        trEl.style.display = (matchSearch && matchDept) ? "" : "none";
-                    }});
-                }}
-
-                if (searchInput) searchInput.addEventListener("input", filterMatrixLive);
-                if (deptSelect) deptSelect.addEventListener("change", filterMatrixLive);
-            }});
-        </script>
     </body>
     </html>
     """
@@ -3341,8 +3073,6 @@ async def export_matrix_excel(
     request: Request,
     start_date: str = None,
     end_date: str = None,
-    department: str = None,
-    search: str = None,
     drh_session: str = Cookie(None),
     lang: str = Cookie(None)
 ):
@@ -3362,13 +3092,8 @@ async def export_matrix_excel(
     try:
         conn = get_db_connection()
         with conn.cursor() as cursor:
-            days_list, emp_matrix, s_date, e_date, _, holidays_map = build_monthly_matrix_data(
-                cursor,
-                start_date,
-                end_date,
-                tr("unknown", current_lang),
-                department_filter=(department or "").strip(),
-                search_filter=(search or "").strip(),
+            days_list, emp_matrix, s_date, e_date = build_monthly_matrix_data(
+                cursor, start_date, end_date, tr("unknown", current_lang)
             )
         conn.close()
 
@@ -3382,9 +3107,6 @@ async def export_matrix_excel(
         grid_border = Border(left=thin, right=thin, top=thin, bottom=thin)
         header_fill = PatternFill("solid", fgColor="EEF2F6")
         day_fill = PatternFill("solid", fgColor="D9E1F2")
-        ontime_fill = PatternFill("solid", fgColor="D1E7DD")
-        sunday_fill = PatternFill("solid", fgColor="F8D7DA")
-        holiday_fill = PatternFill("solid", fgColor="FFF3CD")
 
         ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=num_cols)
         ws.cell(1, 1, tr("mat_sheet_title", current_lang)).font = Font(bold=True, size=14)
@@ -3403,12 +3125,7 @@ async def export_matrix_excel(
         for idx, d in enumerate(days_list, start=1):
             cell = ws.cell(3, idx, d.day)
             cell.font = Font(bold=True, size=9)
-            if d in holidays_map:
-                cell.fill = holiday_fill
-            elif d.weekday() == 6:
-                cell.fill = sunday_fill
-            else:
-                cell.fill = day_fill
+            cell.fill = day_fill
             cell.alignment = Alignment(horizontal="center", vertical="center")
             cell.border = grid_border
             ws.column_dimensions[get_column_letter(idx)].width = 6.2
@@ -3440,16 +3157,9 @@ async def export_matrix_excel(
                 rec = emp["days"].get(d)
                 val = f"{rec['in']}\n{rec['out']}".strip() if rec else ""
                 cell = ws.cell(cur_row, idx, val)
-                cell.font = Font(size=8.5, bold=bool(rec and rec.get("is_ontime")))
+                cell.font = Font(size=8.5)
                 cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
                 cell.border = grid_border
-
-                if d in holidays_map:
-                    cell.fill = holiday_fill
-                elif d.weekday() == 6:
-                    cell.fill = sunday_fill
-                elif rec and rec.get("is_ontime"):
-                    cell.fill = ontime_fill
 
             cur_row += 1
 
@@ -4283,11 +3993,13 @@ async def receive_attendance(request: Request):
         if query_dev:
             device_id = f"Terminal_{query_dev.strip()}"
 
-        json_match = re.search(r'\{[\s\S]*\}', raw_text)
-        json_str = json_match.group(0) if json_match else raw_text
+        # Identifiant du terminal : champs du niveau racine uniquement.
+        # (AccessControllerEvent.serialNo est le n° de l'événement, pas celui de l'appareil.)
+        DEVICE_KEYS = ["macAddress", "deviceID", "deviceSerialNo", "serialNumber", "shortSerialNumber", "deviceIpAddress", "ipAddress"]
 
         try:
-            data = json.loads(json_str)
+            # Décode le premier objet JSON seulement (ignore le reste du message multipart)
+            data, _ = json.JSONDecoder().raw_decode(raw_text[raw_text.index("{"):])
 
             def find_key(obj, key):
                 if isinstance(obj, dict):
@@ -4304,11 +4016,11 @@ async def receive_attendance(request: Request):
                             return res
                 return None
 
-            if not device_id:
-                for key_candidate in ["serialNo", "serialNumber", "deviceID", "deviceSerialNo", "macAddress", "ipAddress", "deviceIpAddress"]:
-                    val = find_key(data, key_candidate)
-                    if val:
-                        device_id = val
+            if not device_id and isinstance(data, dict):
+                for key_candidate in DEVICE_KEYS:
+                    val = data.get(key_candidate)
+                    if val is not None and str(val).strip():
+                        device_id = str(val).strip()
                         break
 
             acs_event = data.get("AccessControllerEvent") if isinstance(data, dict) else None
@@ -4326,11 +4038,11 @@ async def receive_attendance(request: Request):
             print(f"Erreur parsing JSON Hikvision : {e}")
 
         if not device_id:
-            for dev_pattern in [
-                r'"(?:serialNo|serialNumber|deviceID|deviceSerialNo|macAddress)"\s*[:=]\s*["\']?([^"\'<>,\s]+)["\']?',
-                r'<(?:serialNo|serialNumber|deviceID|macAddress)>([^<]+)</(?:serialNo|serialNumber|deviceID|macAddress)>'
-            ]:
-                m_dev = re.search(dev_pattern, raw_text)
+            for dev_key in DEVICE_KEYS:
+                m_dev = (
+                    re.search(r'"%s"\s*[:=]\s*"([^"]+)"' % dev_key, raw_text)
+                    or re.search(r'<%s>([^<]+)</%s>' % (dev_key, dev_key), raw_text)
+                )
                 if m_dev:
                     device_id = m_dev.group(1).strip()
                     break
@@ -4381,7 +4093,7 @@ async def receive_attendance(request: Request):
                 """
                 INSERT INTO attendance_raw_logs (badge_or_card_id, punch_timestamp, device_id, punch_type)
                 VALUES (%s, %s, %s, %s)
-                ON CONFLICT (badge_or_card_id, punch_timestamp, device_id) DO NOTHING
+                ON CONFLICT DO NOTHING
                 """,
                 (employee_no, event_punch_time, device_id, punch_type)
             )
